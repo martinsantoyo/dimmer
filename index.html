@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="es"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Dimmer LED</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;padding:24px 16px;background:#15171c;color:#f2f2f2;font-family:system-ui,sans-serif}
+main{max-width:420px;margin:auto}
+h1{font-size:22px;margin:0 0 16px}
+section{background:#23262e;border-radius:12px;padding:20px;margin-bottom:16px}
+.fila{display:flex;justify-content:space-between;align-items:center;gap:12px;font-size:18px}
+button{border:0;border-radius:8px;padding:12px 18px;min-height:46px;font-size:16px;background:#444955;color:#fff}
+button.on{background:#ffb938;color:#221800}
+button:disabled,input:disabled{opacity:.45}
+input[type=range]{width:100%;height:44px;margin-top:12px;accent-color:#ffb938}
+label{display:block;font-size:15px;margin-bottom:6px}
+#clave{width:100%;height:46px;padding:0 12px;font-size:16px;border-radius:8px;border:1px solid #7a8090;background:#15171c;color:#fff}
+.conectar{width:100%;margin-top:8px}
+.aviso{min-height:20px;margin:10px 0 0;font-size:14px;color:#c9cdd6}
+.error{color:#ff9c8f}
+</style></head><body><main>
+<h1>Dimmer LED</h1>
+<section><label for="clave">Clave de las tiras</label>
+<input id="clave" type="password" maxlength="12" autocomplete="off">
+<p class="aviso error" id="general" role="status"></p></section>
+<div id="tiras"></div>
+</main><script>
+const SERVICIO='6e400001-b5a3-f393-e0a9-e50e24dcca9e';
+const ENTRADA='6e400002-b5a3-f393-e0a9-e50e24dcca9e';
+const SALIDA='6e400003-b5a3-f393-e0a9-e50e24dcca9e';
+const $=id=>document.getElementById(id);
+const tiras=[0,1].map(()=>({b:50,on:0,lista:false,equipo:null,entrada:null,cola:Promise.resolve(),brilloPendiente:null}));
+
+$('tiras').innerHTML=[0,1].map(i=>`<section>
+<div class="fila"><span>Tira ${i+1}: <b id="v${i}">--</b> %</span><button id="b${i}" disabled>Apagada</button></div>
+<input id="r${i}" type="range" min="1" max="100" aria-label="Brillo de la tira ${i+1}" disabled>
+<button class="conectar" id="c${i}">Conectar tira ${i+1}</button>
+<p class="aviso" id="e${i}" role="status">Sin conectar</p></section>`).join('');
+
+try{$('clave').value=localStorage.getItem('claveDimmer')||'';}catch(e){}
+
+const aviso=(i,texto,error)=>{$('e'+i).textContent=texto;$('e'+i).className='aviso'+(error?' error':'');};
+const pintar=i=>{
+  const t=tiras[i];
+  $('v'+i).textContent=t.lista?t.b:'--';
+  $('r'+i).value=t.b;
+  $('r'+i).disabled=$('b'+i).disabled=!t.lista;
+  $('b'+i).textContent=t.on?'Encendida':'Apagada';
+  $('b'+i).className=t.on&&t.lista?'on':'';
+  $('c'+i).textContent=t.lista?'Desconectar':'Conectar tira '+(i+1);
+};
+const mandar=(i,texto)=>{
+  const t=tiras[i];
+  t.cola=t.cola.then(()=>t.entrada.writeValueWithResponse(new TextEncoder().encode(texto)))
+    .catch(()=>{if(t.lista)aviso(i,'No se pudo enviar. Acerca el celular.',true);});
+  return t.cola;
+};
+const mandarBrillo=i=>{
+  const t=tiras[i],nuevo=t.brilloPendiente===null;
+  t.brilloPendiente=t.b;
+  if(!nuevo)return;
+  t.cola=t.cola.then(()=>{
+    const b=t.brilloPendiente;t.brilloPendiente=null;
+    return t.entrada.writeValueWithResponse(new TextEncoder().encode('b '+b));
+  }).catch(()=>{if(t.lista)aviso(i,'No se pudo enviar. Acerca el celular.',true);});
+};
+const conectar=async i=>{
+  const t=tiras[i],clave=$('clave').value.trim();
+  if(!clave){$('general').textContent='Escribe primero la clave.';$('clave').focus();return;}
+  $('general').textContent='';
+  $('c'+i).disabled=true;
+  try{
+    if(!t.equipo){
+      t.equipo=await navigator.bluetooth.requestDevice({filters:[{name:'Dimmer Tira '+(i+1)}],optionalServices:[SERVICIO]});
+      t.equipo.addEventListener('gattserverdisconnected',()=>{
+        const antes=t.lista;t.lista=false;pintar(i);
+        aviso(i,antes?'Se desconectó':'No aceptó la conexión. Revisa la clave.',!antes);
+      });
+    }
+    aviso(i,'Conectando…');
+    const servidor=await t.equipo.gatt.connect();
+    const servicio=await servidor.getPrimaryService(SERVICIO);
+    t.entrada=await servicio.getCharacteristic(ENTRADA);
+    const salida=await servicio.getCharacteristic(SALIDA);
+    salida.addEventListener('characteristicvaluechanged',e=>{
+      const m=new TextDecoder().decode(e.target.value).match(/^(\d+),([01])/);
+      if(!m)return;
+      if(!t.lista){
+        t.b=+m[1];t.on=+m[2];t.lista=true;pintar(i);aviso(i,'Conectada');
+        try{localStorage.setItem('claveDimmer',clave);}catch(x){}
+      }
+    });
+    await salida.startNotifications();
+    t.cola=Promise.resolve();t.brilloPendiente=null;
+    await mandar(i,'clave '+clave);
+  }catch(e){
+    if(e.name==='NotFoundError')aviso(i,'No elegiste ningún dispositivo.',true);
+    else aviso(i,'No se pudo conectar. Acércate y vuelve a intentar.',true);
+    if(t.equipo&&t.equipo.gatt.connected)t.equipo.gatt.disconnect();
+  }
+  $('c'+i).disabled=false;
+};
+[0,1].forEach(i=>{
+  const t=tiras[i];
+  $('c'+i).onclick=()=>t.lista?t.equipo.gatt.disconnect():conectar(i);
+  $('r'+i).oninput=e=>{t.b=+e.target.value;t.on=1;pintar(i);mandarBrillo(i);};
+  $('b'+i).onclick=()=>{t.on=t.on?0:1;pintar(i);mandar(i,t.on?'on':'off');};
+});
+if(!navigator.bluetooth){
+  $('general').textContent='Este navegador no permite Bluetooth. Usa Chrome en Android o en computadora.';
+  $('c0').disabled=$('c1').disabled=true;
+}
+</script></body></html>
